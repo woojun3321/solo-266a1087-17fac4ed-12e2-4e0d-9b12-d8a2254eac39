@@ -29,16 +29,21 @@ from typing import Any
 
 import httpx
 import uvicorn
-from dnslib import A, CLASS, QTYPE, RR, SOA, DNSHeader, DNSQuestion, DNSRecord
-from fastapi import FastAPI
+from dnslib import (
+    A, CLASS, QTYPE, RR, SOA, DNSHeader, DNSQuestion, DNSRecord, PTR,
+)
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from .ptr import PtrDesignationError, canonical_ipv4, parse_ptr_qname
 from .state import ZoneState, normalize_name
 
 logger = logging.getLogger("auth-dns")
 
 SOA_SERIAL = 2026120401
 SOA_TIMES = (SOA_SERIAL, 7200, 3600, 1209600, 60)
+PTR_RECORD_TTL = 60
 
 
 # --------------------------------------------------------------------------- admin schemas
@@ -50,6 +55,22 @@ class DomainUpsertBody(BaseModel):
 
 class DelayBody(BaseModel):
     domain: str | None = None
+    seconds: float = Field(..., ge=0.0, le=300.0)
+
+
+class PtrOwnerBody(BaseModel):
+    domain: str = Field(..., min_length=1, description="作为唯一 PTR 目标的域名")
+    delay: float | None = Field(
+        default=None, ge=0.0, le=300.0, description="该地址 PTR 应答的排队延迟（秒）"
+    )
+    await_queued: bool = Field(
+        default=False,
+        description="为 true 时先等该地址已排队的旧 PTR 应答发完，再确认归属变更",
+    )
+    await_timeout_seconds: float = Field(default=2.0, ge=0.0, le=30.0)
+
+
+class PtrDelayBody(BaseModel):
     seconds: float = Field(..., ge=0.0, le=300.0)
 
 
@@ -80,6 +101,12 @@ class AuthDnsProtocol(asyncio.DatagramProtocol):
 
         question = request.questions[0]
         qname = str(question.qname).rstrip(".").lower()
+        qtype = int(question.qtype)
+
+        if qtype == QTYPE.PTR:
+            self._handle_ptr(request, question, qname, addr)
+            return
+
         delay = self.state.delay_for(qname)
 
         # Build the reply NOW, from the current zone, and snapshot its bytes.
@@ -110,7 +137,84 @@ class AuthDnsProtocol(asyncio.DatagramProtocol):
         )
         self._send(packet, addr, qname)
 
-    def _send(self, packet: bytes, addr: tuple[str, int], qname: str) -> None:
+    # ------------------------------------------------------------- PTR handling
+    def _handle_ptr(
+        self, request: DNSRecord, question: DNSQuestion, qname: str,
+        addr: tuple[str, int],
+    ) -> None:
+        """Answer a PTR query from the *owner as of query arrival*.
+
+        The reply bytes are built immediately (owner snapshot) and only sent
+        later if the address has a queue delay.  An ownership change or a
+        release that happens while this reply is queued must not alter it: it
+        was already decided when the query arrived.
+        """
+        self.state.stats["ptr_queries_received"] += 1
+        address = parse_ptr_qname(qname)
+        if address is None:
+            # Not an IPv4 reverse query: we publish no PTR data for it.
+            self._send(self._build_ptr_reply(request, question, None), addr, qname)
+            return
+
+        binding = self.state.ptr_owner(address)
+        owner = binding.domain if binding is not None and binding.domain else None
+        delay = binding.delay if binding is not None else 0.0
+
+        reply = self._build_ptr_reply(request, question, address, owner)
+        packet = reply.pack()
+        if delay > 0:
+            self.state.stats["ptr_scheduled"] += 1
+            self.state.ptr_queue_begin(address)
+            logger.info(
+                "PTR qname=%s ip=%s -> %s queued delay=%.2fs (txid=%#06x)",
+                qname, address, owner, delay, request.header.id,
+            )
+            self.loop.call_later(
+                delay, self._send_scheduled_ptr, packet, addr, address
+            )
+        else:
+            self._send(packet, addr, qname)
+
+    def _send_scheduled_ptr(
+        self, packet: bytes, addr: tuple[str, int], address: str
+    ) -> None:
+        self.state.ptr_queue_end(address)
+        self._send(packet, addr, address)
+
+    def _build_ptr_reply(
+        self,
+        request: DNSRecord,
+        question: DNSQuestion,
+        address: str | None,
+        owner: str | None = None,
+    ) -> DNSRecord:
+        reply = DNSRecord(
+            DNSHeader(
+                id=request.header.id,
+                qr=1,
+                aa=1,
+                tc=0,
+                rd=request.header.rd,
+                ra=0,
+                rcode=0,
+            )
+        )
+        reply.add_question(question)
+        if address is not None and owner:
+            reply.add_answer(
+                RR(question.qname, QTYPE.PTR, CLASS.IN, PTR_RECORD_TTL, PTR(owner))
+            )
+            self.state.stats["ptr_replies_built"] += 1
+            return reply
+
+        # No owner (released, never designated, wrong address form): NXDOMAIN.
+        self.state.stats["ptr_nxdomain_replies_built"] += 1
+        reply.header.rcode = 3
+        return reply
+
+    def _send(
+        self, packet: bytes, addr: tuple[str, int], qname: str
+    ) -> None:
         if self.transport is None:
             logger.error("no transport available; dropping reply for %s", qname)
             return
@@ -266,6 +370,100 @@ def create_admin_app(
         removed = state.delete(key)
         return {"ok": True, "domain": key, "deleted": removed}
 
+    # --------------------------------------------------------------- PTR admin
+    @app.get("/admin/ptr", summary="查看 IPv4 PTR 归属与发布者")
+    async def ptr_view() -> dict[str, Any]:
+        return {"ok": True, **state.ptr_snapshot()}
+
+    @app.get("/admin/ptr/owners", summary="仅查看 PTR 归属")
+    async def ptr_owners() -> dict[str, Any]:
+        return {"ok": True, "owners": state.ptr_snapshot()["owners"]}
+
+    @app.put("/admin/ptr/{address}", summary="为 IPv4 地址指定唯一 PTR 域名")
+    async def designate_ptr(address: str, body: PtrOwnerBody) -> Any:
+        try:
+            ip = canonical_ipv4(address)
+            key = normalize_name(body.domain)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        previous = state.ptr_owner(ip)
+        previous_owner = previous.domain if previous and previous.domain else None
+        # Snapshot the old name *before* anything can change it, so a failure
+        # can truthfully report that the previous ownership was preserved.
+        if body.await_queued:
+            drained = await state.wait_ptr_queues_drained(
+                body.await_timeout_seconds, ip
+            )
+            if not drained:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "ptr_queues_not_drained",
+                        "message": (
+                            "该地址已排队的 PTR 应答在 "
+                            f"{body.await_timeout_seconds}s 内未发完，归属未变更"
+                        ),
+                        "address": ip,
+                        "queued_replies": state.ptr_queued(ip),
+                        "previous_owner": previous_owner,
+                    },
+                )
+        try:
+            binding = state.set_ptr_owner(ip, key, body.delay)
+        except PtrDesignationError as exc:
+            logger.warning("PTR owner selection rejected for %s -> %s: %s",
+                           ip, key, exc.reason)
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "error": exc.reason,
+                    "message": exc.message,
+                    "address": exc.address,
+                    "requested_domain": exc.domain,
+                    "previous_owner": exc.previous,
+                    "publishers": state.publishers(ip),
+                    "owners": state.ptr_snapshot()["owners"],
+                },
+            )
+        return {
+            "ok": True,
+            "address": binding.address,
+            "owner": binding.domain,
+            "previous_owner": previous_owner,
+            "changed": previous_owner != binding.domain,
+            "delay_seconds": binding.delay,
+            "publishers": state.publishers(ip),
+            "owners": state.ptr_snapshot()["owners"],
+        }
+
+    @app.delete("/admin/ptr/{address}", summary="解除 IPv4 地址的 PTR 归属")
+    async def release_ptr(address: str) -> Any:
+        try:
+            ip = canonical_ipv4(address)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        binding = state.clear_ptr_owner(ip)
+        released = binding is not None and bool(binding.domain)
+        return {
+            "ok": True,
+            "address": ip,
+            "released": released,
+            "previous_owner": binding.domain if released else None,
+            "owners": state.ptr_snapshot()["owners"],
+        }
+
+    @app.post("/admin/ptr/{address}/delay", summary="设置该地址 PTR 应答排队延迟")
+    async def ptr_delay(address: str, body: PtrDelayBody) -> Any:
+        try:
+            ip = canonical_ipv4(address)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        seconds = state.set_ptr_delay(ip, body.seconds)
+        return {"ok": True, "address": ip, "delay_seconds": seconds,
+                "queued_replies": state.ptr_queued(ip)}
+
     @app.post("/admin/delay")
     async def set_delay(body: DelayBody) -> dict[str, Any]:
         return {"ok": True, **state.set_delay(body.domain, body.seconds)}
@@ -303,7 +501,18 @@ def load_zone_file(state: ZoneState, path: str) -> None:
             ttl=int(item.get("ttl", 60)),
             delay=item.get("delay_seconds", item.get("delay")),
         )
-    logger.info("loaded %d domains from %s", len(data.get("domains", [])), path)
+    # Seed PTR ownership only after the A records exist (selection validates
+    # that the chosen name currently publishes the address).
+    for binding in data.get("ptr_owners", []):
+        try:
+            state.set_ptr_delay(
+                binding["address"], float(binding.get("delay_seconds", 0.0))
+            )
+            state.set_ptr_owner(binding["address"], binding["domain"])
+        except (KeyError, ValueError) as exc:
+            logger.warning("skipping invalid seeded PTR owner %s: %s", binding, exc)
+    logger.info("loaded %d domains and %d PTR owners from %s",
+                len(data.get("domains", [])), len(data.get("ptr_owners", [])), path)
 
 
 async def amain() -> None:

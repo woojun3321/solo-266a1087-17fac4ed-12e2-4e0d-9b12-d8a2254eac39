@@ -19,7 +19,16 @@ Then exercises, with real UDP packets and real HTTP:
   9. revocation while a delayed old answer is in flight:
        - timed-out caller never gets the old address and it is never cached;
        - still-waiting caller receives a `revoked` failure, not addresses;
- 10. input validation and the demo page.
+ 10. PTR ownership for a shared IPv4 address over real UDP:
+       - designate one of several publishing names; PTR returns it;
+       - failed designation keeps the previous owner;
+       - ownership change / release while a delayed PTR is queued: the queued
+         reply still answers with the send-time owner, later queries use the new
+         state, and other addresses' PTR / original A lookups are unaffected;
+       - `await_queued` confirms only after this address's queued reply is sent;
+       - removing the address / revoking the owner releases PTR; restoring the
+         A record requires a new designation; no owner -> NXDOMAIN;
+ 11. input validation and the demo page.
 
 Usage:  python scripts/selftest.py
 Exit code is 0 only when every check passes.  A JSON report is written to
@@ -56,6 +65,11 @@ SEEDS: list[tuple[str, list[str], int, float]] = [
     ("concurrent.campus.local", ["10.40.0.9"], 60, 1.0),
     ("revoke.inflight.campus.local", ["10.50.0.31"], 60, 2.2),
     ("revoke.waiting.campus.local", ["10.51.0.44"], 60, 1.2),
+    # Two names publish the same IPv4 addresses -> PTR ownership is explicit.
+    ("printer-a.campus.local", ["10.70.0.11", "10.70.0.12"], 30, 0.0),
+    ("printer-b.campus.local", ["10.70.0.12"], 30, 0.0),
+    ("queue.owner.campus.local", ["10.70.0.21"], 30, 0.0),
+    ("queue.alt.campus.local", ["10.70.0.21", "10.70.0.22"], 30, 0.0),
 ]
 
 
@@ -76,17 +90,24 @@ def free_udp_port() -> int:
 
 
 def dns_a_query_sync(name: str, port: int, timeout: float = 3.0) -> tuple[int, list[str]]:
+    """Direct dnslib UDP A query against the authoritative server."""
+    return dns_query_sync(name, port, QTYPE.A, timeout)
+
+
+def dns_query_sync(
+    name: str, port: int, qtype: int, timeout: float = 3.0
+) -> tuple[int, list[str]]:
     """Direct dnslib UDP query against the authoritative server."""
     request = DNSRecord(DNSHeader(id=random.randint(1, 0xFFFF), qr=0, rd=1))
-    request.add_question(DNSQuestion(name, QTYPE.A, CLASS.IN))
+    request.add_question(DNSQuestion(name, qtype, CLASS.IN))
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(timeout)
     try:
         sock.sendto(request.pack(), ("127.0.0.1", port))
         data, _ = sock.recvfrom(4096)
         message = DNSRecord.parse(data)
-        ips = [str(rr.rdata) for rr in message.rr if rr.rtype == QTYPE.A]
-        return int(message.header.rcode), ips
+        answers = [str(rr.rdata) for rr in message.rr if rr.rtype == qtype]
+        return int(message.header.rcode), answers
     finally:
         sock.close()
 
@@ -527,8 +548,271 @@ async def main() -> int:
                 f"fenced_while_waiting={payload.get('stats', {}).get('fenced_while_waiting')}",
             )
 
-            # ------------------------------------------------- 10. validation / UI
-            print("\n[10] validation and demo page")
+            # ----------------------------- 10. PTR ownership (real UDP packets)
+            print("\n[10] PTR ownership: shared IPv4, release and queued replies")
+            ip_shared = "10.70.0.12"
+
+            async def udp(name: str, qtype: int = QTYPE.PTR, timeout: float = 3.0):
+                return await asyncio.to_thread(dns_query_sync, name, dns_port, qtype, timeout)
+
+            async def udp_ptr(address: str, timeout: float = 3.0):
+                """PTR over UDP using both the literal IP and the reverse name."""
+                literal = await udp(address, QTYPE.PTR, timeout)
+                reverse = await udp(
+                    ".".join(reversed(address.split("."))) + ".in-addr.arpa",
+                    QTYPE.PTR, timeout,
+                )
+                return literal, reverse
+
+            async def ptr_owner(address: str) -> str | None:
+                payload = (await client.get("/admin/ptr")).json()
+                for item in payload["owners"]:
+                    if item["address"] == address:
+                        return item["domain"]
+                return None
+
+            # 10.0 no owner yet -> NXDOMAIN (both QNAME forms)
+            before = await client.get("/admin/ptr")
+            rec.check(
+                "PTR 初始无归属 -> /admin/ptr owners 为空",
+                before.status_code == 200 and before.json()["publishers"][ip_shared]
+                == ["printer-a.campus.local", "printer-b.campus.local"],
+                str(before.json().get("publishers", {}).get(ip_shared)),
+            )
+            literal, reverse = await udp_ptr(ip_shared)
+            rec.check(
+                "无归属时 UDP PTR（字面 IP）返回 NXDOMAIN",
+                literal[0] == 3 and literal[1] == [], f"rcode={literal[0]} answers={literal[1]}",
+            )
+            rec.check(
+                "无归属时 UDP PTR（in-addr.arpa）返回 NXDOMAIN",
+                reverse[0] == 3 and reverse[1] == [], f"rcode={reverse[0]} answers={reverse[1]}",
+            )
+
+            # 10.1 designate one of the two names that publish the address
+            d = await client.put(
+                "/admin/ptr/10.70.0.12", json={"domain": "printer-b.campus.local"}
+            )
+            rec.check(
+                "从多个发布者中指定唯一 PTR 目标成功",
+                d.status_code == 200 and d.json().get("owner") == "printer-b.campus.local",
+                json.dumps(d.json(), ensure_ascii=False)[:300],
+            )
+            literal, reverse = await udp_ptr(ip_shared)
+            rec.check(
+                "UDP PTR（字面 IP）返回指定域名",
+                literal[0] == 0 and literal[1] == ["printer-b.campus.local."],
+                f"rcode={literal[0]} answers={literal[1]}",
+            )
+            rec.check(
+                "UDP PTR（in-addr.arpa）返回同一指定域名",
+                reverse[0] == 0 and reverse[1] == ["printer-b.campus.local."],
+                f"rcode={reverse[0]} answers={reverse[1]}",
+            )
+
+            # 10.2 failed designation keeps previous owner
+            bad = await client.put(
+                "/admin/ptr/10.70.0.12",
+                json={"domain": "unrelated.campus.local"},  # unknown in the zone
+            )
+            rec.check(
+                "指定不在区内的域名被拒绝（409/domain_unknown）",
+                bad.status_code == 409 and bad.json().get("error") == "domain_unknown",
+                json.dumps(bad.json(), ensure_ascii=False)[:300],
+            )
+            rec.check(
+                "指定失败时保留原归属",
+                bad.json().get("previous_owner") == "printer-b.campus.local"
+                and await ptr_owner(ip_shared) == "printer-b.campus.local",
+                f"previous={bad.json().get('previous_owner')} owner={await ptr_owner(ip_shared)}",
+            )
+            bad2 = await client.put(
+                "/admin/ptr/10.70.0.12",
+                json={"domain": "printer-a.campus.local2"},  # also unknown
+            )
+            rec.check(
+                "第二次失败指定同样保留原归属",
+                bad2.status_code == 409
+                and await ptr_owner(ip_shared) == "printer-b.campus.local",
+                f"status={bad2.status_code} owner={await ptr_owner(ip_shared)}",
+            )
+            literal, _ = await udp_ptr(ip_shared)
+            rec.check(
+                "指定失败后 UDP PTR 仍返回原归属",
+                literal[0] == 0 and literal[1] == ["printer-b.campus.local."],
+                f"rcode={literal[0]} answers={literal[1]}",
+            )
+
+            # 10.3 delayed PTR queued under owner B; ownership changes to A while
+            #      it is in flight; queued reply must still answer B.
+            await client.post("/admin/ptr/10.70.0.12/delay", json={"seconds": 1.2})
+            queued = asyncio.create_task(udp(ip_shared, QTYPE.PTR, 4.0))
+            await asyncio.sleep(0.4)
+            state = (await client.get("/admin/ptr")).json()
+            rec.check(
+                "延迟期间该地址已有 PTR 应答在排队",
+                state.get("queued_replies", 0) >= 1,
+                f"queued_replies={state.get('queued_replies')}",
+            )
+            # While queued: another address's PTR and the original A query work.
+            await client.put(
+                "/admin/ptr/10.70.0.11", json={"domain": "printer-a.campus.local"}
+            )
+            rcode_b, answers_b = await udp("10.70.0.11", QTYPE.PTR, 1.5)
+            rec.check(
+                "延迟期间其他地址的 PTR 照常立即答复",
+                rcode_b == 0 and answers_b == ["printer-a.campus.local."],
+                f"rcode={rcode_b} answers={answers_b}",
+            )
+            rcode_a, answers_a = await udp(
+                "printer-a.campus.local", QTYPE.A, 1.5
+            )
+            rec.check(
+                "延迟期间原有 A 查询照常答复",
+                rcode_a == 0 and set(answers_a) == {"10.70.0.11", "10.70.0.12"},
+                f"rcode={rcode_a} answers={answers_a}",
+            )
+            d2 = await client.put(
+                "/admin/ptr/10.70.0.12", json={"domain": "printer-a.campus.local"}
+            )
+            rec.check(
+                "延迟期间换归属成功",
+                d2.status_code == 200
+                and d2.json().get("previous_owner") == "printer-b.campus.local"
+                and d2.json().get("owner") == "printer-a.campus.local",
+                json.dumps(d2.json(), ensure_ascii=False)[:300],
+            )
+            q_rcode, q_answers = await queued
+            rec.check(
+                "已排队的 PTR 仍按发送时归属（printer-b）答复",
+                q_rcode == 0 and q_answers == ["printer-b.campus.local."],
+                f"rcode={q_rcode} answers={q_answers}",
+            )
+            await client.post("/admin/ptr/10.70.0.12/delay", json={"seconds": 0})
+            literal, _ = await udp_ptr(ip_shared)
+            rec.check(
+                "换归属后的新 PTR 查询返回新归属",
+                literal[0] == 0 and literal[1] == ["printer-a.campus.local."],
+                f"rcode={literal[0]} answers={literal[1]}",
+            )
+
+            # 10.2b a name that stopped publishing the address cannot be chosen
+            await client.put(
+                "/admin/auth/domains/printer-b.campus.local",
+                json={"addresses": ["10.71.0.99"], "ttl": 30},
+            )
+            emptied = await client.put(
+                "/admin/ptr/10.70.0.12", json={"domain": "printer-b.campus.local"}
+            )
+            rec.check(
+                "指定已不再发布该地址的域名被拒绝，归属保持",
+                emptied.status_code == 409
+                and emptied.json().get("error") == "address_not_published"
+                and await ptr_owner(ip_shared) == "printer-a.campus.local",
+                f"status={emptied.status_code} error={emptied.json().get('error')} "
+                f"owner={await ptr_owner(ip_shared)}",
+            )
+
+            # 10.4 await_queued: confirmation waits for this address's queued
+            #      replies, then subsequent queries see the new owner.
+            ip_queue = "10.70.0.21"
+            await client.put(
+                f"/admin/ptr/{ip_queue}", json={"domain": "queue.owner.campus.local"}
+            )
+            await client.post(f"/admin/ptr/{ip_queue}/delay", json={"seconds": 0.8})
+            queued2 = asyncio.create_task(udp(ip_queue, QTYPE.PTR, 4.0))
+            await asyncio.sleep(0.25)
+            t0 = time.monotonic()
+            confirmed = await client.put(
+                f"/admin/ptr/{ip_queue}",
+                json={"domain": "queue.alt.campus.local", "await_queued": True,
+                      "await_timeout_seconds": 2.0},
+            )
+            waited = time.monotonic() - t0
+            rec.check(
+                "await_queued 等待该地址排队应答发完后再确认",
+                confirmed.status_code == 200 and waited >= 0.35,
+                f"status={confirmed.status_code} waited={waited:.2f}s",
+            )
+            q2_rcode, q2_answers = await queued2
+            rec.check(
+                "等待排空场景下已排队应答仍为旧归属",
+                q2_rcode == 0 and q2_answers == ["queue.owner.campus.local."],
+                f"rcode={q2_rcode} answers={q2_answers}",
+            )
+            await client.post(f"/admin/ptr/{ip_queue}/delay", json={"seconds": 0})
+            literal, _ = await udp_ptr(ip_queue)
+            rec.check(
+                "确认后的新 PTR 查询返回新归属",
+                literal[0] == 0 and literal[1] == ["queue.alt.campus.local."],
+                f"rcode={literal[0]} answers={literal[1]}",
+            )
+
+            # 10.5 removing the address from the owner releases PTR
+            resp = await client.put(
+                "/admin/auth/domains/printer-a.campus.local",
+                json={"addresses": ["10.70.0.11"], "ttl": 30},
+            )
+            rec.check(
+                "从归属域名移除该地址成功",
+                resp.status_code == 200,
+                json.dumps(resp.json(), ensure_ascii=False)[:200],
+            )
+            literal, reverse = await udp_ptr(ip_shared)
+            rec.check(
+                "移除地址后 PTR 解除指向 -> NXDOMAIN",
+                literal[0] == 3 and literal[1] == [] and reverse[0] == 3,
+                f"rcode={literal[0]} answers={literal[1]}",
+            )
+            rec.check(
+                "解除后 /admin/ptr 无该地址归属",
+                await ptr_owner(ip_shared) is None,
+                str(await ptr_owner(ip_shared)),
+            )
+
+            # 10.6 restoring the A record does NOT restore PTR
+            resp = await client.put(
+                "/admin/auth/domains/printer-a.campus.local",
+                json={"addresses": ["10.70.0.11", "10.70.0.12"], "ttl": 30},
+            )
+            rec.check("恢复 A 记录成功", resp.status_code == 200)
+            literal, _ = await udp_ptr(ip_shared)
+            rec.check(
+                "恢复 A 记录后 PTR 仍无归属（需重新指定）",
+                literal[0] == 3 and literal[1] == [],
+                f"rcode={literal[0]} answers={literal[1]}",
+            )
+            again = await client.put(
+                "/admin/ptr/10.70.0.12", json={"domain": "printer-a.campus.local"}
+            )
+            rec.check(
+                "重新指定后 PTR 恢复",
+                again.status_code == 200, again.text[:200],
+            )
+            literal, _ = await udp_ptr(ip_shared)
+            rec.check(
+                "重新指定后 UDP PTR 返回该域名",
+                literal[0] == 0 and literal[1] == ["printer-a.campus.local."],
+                f"rcode={literal[0]} answers={literal[1]}",
+            )
+
+            # 10.7 revoking the owner releases PTR (no re-designation after it)
+            await client.post("/admin/auth/domains/printer-a.campus.local/revoke")
+            literal, reverse = await udp_ptr("10.70.0.11")
+            rec.check(
+                "撤名归属域名后 PTR 解除 -> NXDOMAIN",
+                literal[0] == 3 and literal[1] == [] and reverse[0] == 3,
+                f"rcode={literal[0]} answers={literal[1]}",
+            )
+            literal, reverse = await udp_ptr(ip_shared)
+            rec.check(
+                "撤名后其名下另一地址的 PTR 同样解除 -> NXDOMAIN",
+                literal[0] == 3 and literal[1] == [] and reverse[0] == 3,
+                f"rcode={literal[0]} answers={literal[1]}",
+            )
+
+            # ------------------------------------------------- 11. validation / UI
+            print("\n[11] validation and demo page")
             r = await client.get("/v1/a/has%20space.local")
             rec.check("非法域名(空格) -> 422", r.status_code == 422, f"status={r.status_code}")
             r = await client.post("/v1/query",

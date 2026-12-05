@@ -17,6 +17,8 @@ services:
       # revocation-generation fence is established immediately.
       PROXY_INTERNAL_URL: "http://print-proxy:8080"
       LOG_LEVEL: "INFO"
+      # Per-address PTR reply queue delay is set through the admin API
+      # (POST /admin/ptr/{ip}/delay) and is kept in memory only.
     ports:
       # Host-side 15353 -> container 5353/udp for direct `dig @localhost -p 15353`.
       - "15353:5353/udp"

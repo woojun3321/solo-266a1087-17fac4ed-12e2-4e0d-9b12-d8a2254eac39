@@ -35,9 +35,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from .admin_client import AuthAdminClient
+from .ptr_client import PtrLookupError, lookup_ptr
 from .resolver import Resolver
-from .schemas import DelayRequest, DomainUpsertRequest, QueryRequest
-from .validation import normalize_domain, validate_ip_list
+from .schemas import (
+    DelayRequest,
+    DomainUpsertRequest,
+    PtrDelayRequest,
+    PtrOwnerRequest,
+    QueryRequest,
+)
+from .validation import normalize_domain, validate_ip, validate_ip_list
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -138,6 +145,23 @@ def create_app() -> FastAPI:
         refresh: bool = Query(default=False, description="跳过新鲜缓存强制查询"),
     ) -> dict[str, Any]:
         return await _query(domain, timeout, refresh)
+
+    @app.get("/v1/ptr/{address}", tags=["query"],
+             summary="按 IPv4 反查约定的 PTR 域名（真实 UDP PTR）")
+    async def get_ptr(
+        address: str,
+        timeout: float = Query(default=2.0, ge=0.05, le=10.0,
+                              description="本次 PTR 查询最长等候时间（秒）"),
+        reverse: bool = Query(default=False,
+                              description="QNAME 使用 in-addr.arpa 形式（默认直接使用字面 IP）"),
+    ) -> dict[str, Any]:
+        ip = _ipv4(address)
+        try:
+            return await lookup_ptr(
+                ip, dns_host, dns_port, timeout=timeout, reverse=reverse
+            )
+        except PtrLookupError as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
 
     # ---------------------------------------------------------------- proxy ops
     @app.get("/admin/cache", tags=["admin"], summary="查看缓存、撤名纪元与计数")
@@ -269,6 +293,60 @@ def create_app() -> FastAPI:
             return await app.state.admin.reset()
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"权威端重置失败：{exc}") from exc
+
+    # ------------------------------------------------------- PTR ownership admin
+    def _ipv4(value: str) -> str:
+        try:
+            ip = validate_ip(value)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if ip.count(".") != 3:
+            raise HTTPException(
+                status_code=422, detail=f"仅支持 IPv4 地址的 PTR 归属：{value}"
+            )
+        return ip
+
+    @app.get("/admin/ptr", tags=["admin"], summary="查看 PTR 归属、发布者与排队应答")
+    async def ptr_state() -> dict[str, Any]:
+        try:
+            return await app.state.admin.ptr_state()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"无法连接权威管理面：{exc}") from exc
+
+    @app.put("/admin/ptr/{address}", tags=["admin"],
+             summary="为 IPv4 地址指定唯一 PTR 域名（失败保留原归属）")
+    async def ptr_designate(address: str, body: PtrOwnerRequest) -> JSONResponse:
+        ip = _ipv4(address)
+        try:
+            name = normalize_domain(body.domain)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            result, status = await app.state.admin.designate_ptr(
+                ip, name, body.delay, body.await_queued, body.await_timeout_seconds
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"权威端归属变更失败：{exc}") from exc
+        return JSONResponse(status_code=status, content=result)
+
+    @app.delete("/admin/ptr/{address}", tags=["admin"],
+                summary="解除 IPv4 地址的 PTR 归属（随后 PTR 返回 NXDOMAIN）")
+    async def ptr_release(address: str) -> JSONResponse:
+        ip = _ipv4(address)
+        try:
+            result, status = await app.state.admin.release_ptr(ip)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"权威端解除归属失败：{exc}") from exc
+        return JSONResponse(status_code=status, content=result)
+
+    @app.post("/admin/ptr/{address}/delay", tags=["admin"],
+              summary="设置该地址 PTR 应答排队延迟（用于演练延迟期间换归属）")
+    async def ptr_delay(address: str, body: PtrDelayRequest) -> dict[str, Any]:
+        ip = _ipv4(address)
+        try:
+            return await app.state.admin.set_ptr_delay(ip, body.seconds)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"权威端设置延迟失败：{exc}") from exc
 
     @app.exception_handler(Exception)
     async def unhandled(_request: Request, exc: Exception) -> JSONResponse:

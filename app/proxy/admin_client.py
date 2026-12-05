@@ -55,3 +55,53 @@ class AuthAdminClient:
         response = await self._client.post("/admin/reset")
         response.raise_for_status()
         return response.json()
+
+    # ------------------------------------------------------------------- PTR
+    async def ptr_state(self) -> dict[str, Any]:
+        response = await self._client.get("/admin/ptr")
+        response.raise_for_status()
+        return response.json()
+
+    async def designate_ptr(
+        self,
+        address: str,
+        domain: str,
+        delay: float | None = None,
+        await_queued: bool = False,
+        await_timeout_seconds: float = 2.0,
+    ) -> tuple[dict[str, Any], int]:
+        """Select the PTR owner; returns (body, status_code) without raising.
+
+        409 means the selection was rejected (previous owner preserved) or the
+        drain wait timed out — both are reportable outcomes, not transport
+        failures.
+        """
+        payload: dict[str, Any] = {
+            "domain": domain,
+            "await_queued": await_queued,
+            "await_timeout_seconds": await_timeout_seconds,
+        }
+        if delay is not None:
+            payload["delay"] = delay
+        response = await self._client.put(f"/admin/ptr/{address}", json=payload)
+        body: Any
+        try:
+            body = response.json()
+        except Exception:
+            body = {"detail": response.text[:300]}
+        return body, response.status_code
+
+    async def release_ptr(self, address: str) -> tuple[dict[str, Any], int]:
+        response = await self._client.delete(f"/admin/ptr/{address}")
+        try:
+            body = response.json()
+        except Exception:
+            body = {"detail": response.text[:300]}
+        return body, response.status_code
+
+    async def set_ptr_delay(self, address: str, seconds: float) -> dict[str, Any]:
+        response = await self._client.post(
+            f"/admin/ptr/{address}/delay", json={"seconds": seconds}
+        )
+        response.raise_for_status()
+        return response.json()

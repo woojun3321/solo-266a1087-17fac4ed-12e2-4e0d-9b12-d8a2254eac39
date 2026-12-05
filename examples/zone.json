@@ -34,6 +34,28 @@
       "addresses": ["10.50.0.31"],
       "ttl": 60,
       "delay_seconds": 2.2
+    },
+    {
+      "name": "printer-a.campus.local",
+      "addresses": ["10.70.0.11", "10.70.0.12"],
+      "ttl": 30
+    },
+    {
+      "name": "printer-b.campus.local",
+      "addresses": ["10.70.0.12"],
+      "ttl": 30
+    },
+    {
+      "name": "press.room.campus.local",
+      "addresses": ["10.70.0.12"],
+      "ttl": 30
+    }
+  ],
+  "ptr_owners": [
+    {
+      "address": "10.70.0.12",
+      "domain": "printer-b.campus.local",
+      "delay_seconds": 0.0
     }
   ]
 }

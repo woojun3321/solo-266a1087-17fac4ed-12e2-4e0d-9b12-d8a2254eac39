@@ -98,15 +98,17 @@
     </div>
 
     <div class="card">
-      <h2>② 一键场景演示 <span class="tag">自动编排延迟应答、超时回退与撤名在途</span></h2>
+      <h2>② 一键场景演示 <span class="tag">自动编排延迟应答、超时回退、撤名在途与 PTR 换归属</span></h2>
       <div class="btnrow">
         <button onclick="scenarioSeed()">🌱 初始化演示区</button>
         <button class="secondary" onclick="scenarioNormal()">✅ 正常查址 + 缓存命中</button>
         <button class="secondary" onclick="scenarioStale()">⏳ 超时回退 + 晚到刷新</button>
         <button class="danger" onclick="scenarioRevokeInFlight()">🚫 撤名时回包仍在途</button>
+        <button class="secondary" onclick="scenarioPtrChange()">🔁 PTR 延迟期间换归属</button>
         <button class="ghost" onclick="clearLog()">清空日志</button>
       </div>
       <div class="hint">“撤名时回包仍在途”会：对 <code>revoke.inflight.campus.local</code> 发起 0.8s 超时查询（权威端延迟 2.2s 才回旧地址）→ 0.4s 时确认撤名 → 等待旧回包到达，验证它被纪元围栏丢弃、不入缓存；随后新查询得到 NXDOMAIN。</div>
+      <div class="hint">“PTR 延迟期间换归属”会：为共用地址 <code>10.70.0.12</code> 指定 <code>printer-b</code> 并设 1.2s PTR 排队 → 发出一条会排队的 PTR 查询 → 在排队期间改指 <code>printer-a</code> 并验证其他地址 PTR / A 查询不受影响 → 排队旧应答仍按发送时归属答复，之后的新查询按新归属答复。</div>
       <div class="log" id="log"></div>
     </div>
   </section>
@@ -121,10 +123,11 @@
     <div class="card">
       <h2>④ 权威端区状态 <button class="ghost" style="padding:4px 10px;font-size:12px" onclick="loadAuth()">刷新</button></h2>
       <div id="authTable"><div class="hint">通过代理透传 <code>GET /admin/auth/state</code></div></div>
+      <div id="ptrTable" style="margin-top:12px"><div class="hint">PTR 归属与发布者（<code>GET /admin/ptr</code>）</div></div>
     </div>
 
     <div class="card">
-      <h2>⑤ 控制权威端 <span class="tag">延迟应答 / 增改域名 / 撤名</span></h2>
+      <h2>⑤ 控制权威端 <span class="tag">延迟应答 / 增改域名 / 撤名 / PTR 归属</span></h2>
       <label>域名</label>
       <input id="ctlDomain" value="demo.print.local" spellcheck="false">
       <div class="row">
@@ -139,6 +142,20 @@
         <button class="ghost" onclick="ctlRevokeAuthOnly()">仅权威撤名</button>
       </div>
       <div class="hint">“协同撤名”调用代理 <code>/admin/revoke/{域}</code>：先让权威端撤名，再递增代理撤名纪元并清缓存；撤名前发出的在途旧回包将被丢弃。</div>
+
+      <label style="margin-top:16px">PTR 归属：IPv4 地址</label>
+      <div class="row">
+        <div><label>IPv4</label><input id="ptrIp" value="10.70.0.12" spellcheck="false"></div>
+        <div style="flex:2"><label>指定为 PTR 目标（必须仍发布该地址）</label><input id="ptrDomain" value="printer-b.campus.local" spellcheck="false"></div>
+        <div><label>PTR 排队延迟（秒）</label><input id="ptrDelay" type="number" value="0" min="0" max="300" step="0.1"></div>
+      </div>
+      <div class="btnrow">
+        <button class="secondary" onclick="ctlPtrDesignate(false)">指定归属</button>
+        <button class="secondary" onclick="ctlPtrDesignate(true)">排空后确认归属</button>
+        <button class="ghost" onclick="ctlPtrDelayOnly()">设置 PTR 延迟</button>
+        <button class="danger" onclick="ctlPtrRelease()">解除归属</button>
+      </div>
+      <div class="hint">归属变更确认前已排队的 PTR 应答，仍按发送时的归属答复；确认后新查询按新归属。失败（域名未发布该地址 / 已撤名 / 不存在）返回 409 且保留原归属。</div>
     </div>
   </section>
 </main>
@@ -245,7 +262,15 @@ async function loadAuth() {
       <td>${d.revoked ? '<span style="color:var(--bad)">已撤名</span>' : '<span style="color:var(--ok)">在区</span>'}</td></tr>`).join('');
     $('authTable').innerHTML = `<table><thead><tr><th>域名</th><th>A 记录</th><th>TTL</th><th>延迟s</th><th>状态</th></tr></thead>
       <tbody>${rows || '<tr><td colspan=5 class="hint">区为空</td></tr>'}</tbody></table>
-      <div class="hint">统计：收查询 ${st.queries_received} · 实际发回 ${st.responses_sent} · 延迟调度 ${st.delayed_scheduled} · 在途延迟包 ${st.delayed_in_flight} · 正答构建 ${st.positive_replies_built} · NXDOMAIN ${st.nxdomain_replies_built}</div>`;
+      <div class="hint">统计：收查询 ${st.queries_received} · 实际发回 ${st.responses_sent} · 延迟调度 ${st.delayed_scheduled} · 在途延迟包 ${st.delayed_in_flight} · 正答构建 ${st.positive_replies_built} · NXDOMAIN ${st.nxdomain_replies_built} · PTR 查询 ${st.ptr_queries_received ?? 0} · PTR 正答 ${st.ptr_replies_built ?? 0} · PTR NXDOMAIN ${st.ptr_nxdomain_replies_built ?? 0} · PTR 排队 ${a.ptr?.queued_replies ?? 0}</div>`;
+    const ptr = a.ptr || { owners: [], publishers: {} };
+    const ownerRows = ptr.owners.map(o => `<tr><td class="mono">${o.address}</td><td class="mono">${o.domain}</td><td>${o.delay_seconds}</td></tr>`).join('');
+    const pubRows = Object.entries(ptr.publishers || {}).map(([ip, names]) => `<tr><td class="mono">${ip}</td><td class="mono">${names.join(', ')}</td><td>${names.length > 1 ? '共用' : '单一'}</td></tr>`).join('');
+    $('ptrTable').innerHTML = `<table><thead><tr><th>PTR 地址</th><th>当前归属域名</th><th>排队延迟s</th></tr></thead>
+        <tbody>${ownerRows || '<tr><td colspan=3 class="hint">暂无 PTR 归属</td></tr>'}</tbody></table>
+      <div class="hint" style="margin-top:8px">发布者（每个 IPv4 当前被哪些 A 记录域名发布）：</div>
+      <table><thead><tr><th>IPv4</th><th>发布者</th><th>共用</th></tr></thead>
+        <tbody>${pubRows || '<tr><td colspan=3 class="hint">无</td></tr>'}</tbody></table>`;
   } catch (e) { $('authTable').innerHTML = `<div class="hint" style="color:var(--bad)">加载失败：${e}</div>`; }
 }
 
@@ -288,6 +313,91 @@ async function ctlRevokeAuthOnly() {
   } catch (e) { log('权威撤名失败：' + e, 'bad'); }
 }
 
+async function apiAllow409(path, opts) {
+  const res = await fetch(path, opts);
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = { detail: await res.text() }; }
+  return { ok: res.ok, status: res.status, data };
+}
+
+async function ctlPtrDesignate(awaitQueued) {
+  const ip = $('ptrIp').value.trim();
+  const domain = $('ptrDomain').value.trim();
+  const delay = parseFloat($('ptrDelay').value || '0');
+  try {
+    const body = { domain, await_queued: awaitQueued, await_timeout_seconds: 3.0 };
+    if (!awaitQueued && delay === 0) body.delay = 0;
+    const r = await apiAllow409(`/admin/ptr/${encodeURIComponent(ip)}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (r.ok) {
+      log(`PTR 归属确认：${ip} → ${r.data.owner}（原 ${r.data.previous_owner || '无'}，发布者 ${r.data.publishers.join('/')}）`, 'ok');
+    } else {
+      log(`PTR 指定失败（HTTP ${r.status}/${r.data.error}）：${r.data.message}；原归属 ${r.data.previous_owner || '无'} 保持不变`, 'bad');
+    }
+    loadAuth();
+  } catch (e) { log('PTR 指定失败：' + e, 'bad'); }
+}
+async function ctlPtrDelayOnly() {
+  const ip = $('ptrIp').value.trim();
+  const seconds = parseFloat($('ptrDelay').value || '0');
+  try {
+    await api(`/admin/ptr/${encodeURIComponent(ip)}/delay`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seconds }) });
+    log(`已设置 ${ip} 的 PTR 排队延迟 ${seconds}s`, 'info'); loadAuth();
+  } catch (e) { log('PTR 延迟设置失败：' + e, 'bad'); }
+}
+async function ctlPtrRelease() {
+  const ip = $('ptrIp').value.trim();
+  try {
+    const r = await api(`/admin/ptr/${encodeURIComponent(ip)}`, { method: 'DELETE' });
+    log(`已解除 ${ip} 的 PTR 归属（原 ${r.previous_owner || '无'}）；之后 PTR 查询返回 NXDOMAIN`, 'warn');
+    loadAuth();
+  } catch (e) { log('解除 PTR 归属失败：' + e, 'bad'); }
+}
+
+async function scenarioPtrChange() {
+  $('log').dataset.running = '1';
+  try {
+    log('🔁 PTR 换归属演示开始（共用地址 10.70.0.12 由 printer-a / printer-b 同时发布）', 'info');
+    await api('/admin/auth/domains/printer-a.campus.local', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ addresses: ['10.70.0.11', '10.70.0.12'], ttl: 30, delay: 0 }) });
+    await api('/admin/auth/domains/printer-b.campus.local', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ addresses: ['10.70.0.12'], ttl: 30, delay: 0 }) });
+    let r = await apiAllow409('/admin/ptr/10.70.0.12', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain: 'printer-b.campus.local', delay: 0 }) });
+    log(`① 指定 PTR 归属 → printer-b：${r.ok ? '成功' : '失败 ' + r.data.message}`, r.ok ? 'ok' : 'bad');
+    log('② 先探测 picking 一个不发布该地址的域名（应被拒绝且保留原归属）…', 'info');
+    const before = await api('/admin/ptr');
+    const bad = await apiAllow409('/admin/ptr/10.70.0.12', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain: 'print.campus.local' }) });
+    log(`   HTTP ${bad.status}/${bad.data.error}；原归属仍为 ${bad.data.previous_owner}`, bad.ok ? 'bad' : 'ok');
+    log('③ 设置该地址 PTR 排队延迟 1.2s，并真实发起一条 PTR 查询（浏览器经代理 /v1/ptr，由服务端发 UDP）…', 'info');
+    await api('/admin/ptr/10.70.0.12/delay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seconds: 1.2 }) });
+    const ptrQuery = api('/v1/ptr/10.70.0.12?timeout=4').then(r => {
+      log(`   排队中的 PTR 查询返回：rcode=${r.rcode} 归属=${r.answer || '无'}`, r.answer === 'printer-b.campus.local' ? 'ok' : 'bad');
+      return r;
+    }).catch(e => { log('PTR 查询失败：' + e, 'bad'); return null; });
+    await sleep(300);
+    const queued = await api('/admin/ptr');
+    log(`   权威端排队中的 PTR 应答：${queued.queued_replies}（应为 ≥1）`, queued.queued_replies >= 1 ? 'ok' : 'warn');
+    log('④ 排队期间改指 printer-a（同时验证其他地址 PTR 与 A 查询照常）…', 'info');
+    const other = await api('/v1/ptr/10.70.0.11?timeout=2').catch(e => ({ error: String(e) }));
+    log(`   其他地址 10.70.0.11 PTR：rcode=${other.rcode} 归属=${other.answer || '无'}（未受排队影响）`, other.rcode === 0 ? 'ok' : 'warn');
+    const a = await api('/v1/a/printer-a.campus.local?timeout=2');
+    log(`   A 查询 printer-a：${a.result}/${a.source} 地址=[${a.answers.join(', ')}]`, a.result === 'ok' ? 'ok' : 'bad');
+    r = await apiAllow409('/admin/ptr/10.70.0.12', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain: 'printer-a.campus.local' }) });
+    log(`   归属变更：${r.ok ? r.data.previous_owner + ' → ' + r.data.owner : '失败'}`, r.ok ? 'ok' : 'bad');
+    await ptrQuery;
+    await api('/admin/ptr/10.70.0.12/delay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seconds: 0 }) });
+    const after = await api('/v1/ptr/10.70.0.12?timeout=2');
+    log(`⑤ 排队旧查询已按发送时归属答复；新的 PTR 查询返回 ${after.answer}（应为 printer-a）`, after.answer === 'printer-a.campus.local' ? 'ok' : 'bad');
+    loadAuth();
+  } catch (e) { log('PTR 换归属演示失败：' + e, 'bad'); }
+  finally { $('log').dataset.running = ''; }
+}
+
 // ---------------------------------------------------------------- scenarios
 async function scenarioSeed() {
   log('🌱 初始化演示区（经代理透传到权威端）…', 'info');
@@ -296,6 +406,8 @@ async function scenarioSeed() {
     ['late.refresh.campus.local', ['10.30.0.7'], 1, 1.2],
     ['concurrent.campus.local', ['10.40.0.9'], 60, 1.0],
     ['revoke.inflight.campus.local', ['10.50.0.31'], 60, 2.2],
+    ['printer-a.campus.local', ['10.70.0.11', '10.70.0.12'], 30, 0],
+    ['printer-b.campus.local', ['10.70.0.12'], 30, 0],
   ];
   for (const [d, ips, ttl, delay] of seeds) {
     await api(`/admin/auth/domains/${d}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },

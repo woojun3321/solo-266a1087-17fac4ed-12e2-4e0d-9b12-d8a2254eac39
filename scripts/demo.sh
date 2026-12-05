@@ -6,6 +6,10 @@
 #   ./scripts/demo.sh curl      # walk through the API against an already running stack
 #                               # (default; PROXY_URL can override, e.g. http://localhost:8080)
 #   ./scripts/demo.sh docker    # docker compose up --build, wait healthy, then curl walkthrough
+#   ./scripts/demo.sh ptr       # start compose (if docker) or use running stack, then
+#                               # REAL UDP PTR ownership demo (shared IPv4, delayed
+#                               # replies, ownership change mid-queue, release,
+#                               # restore-A-without-PTR, NXDOMAIN)
 #   ./scripts/demo.sh selftest  # run scripts/selftest.py (boots its own local processes)
 #
 set -u
@@ -99,6 +103,86 @@ sys.exit(0 if d.get("stats",{}).get("late_cache_refreshes",0) >= 1 else 1)' \
   ok "curl 演示完成。也可打开浏览器访问 $base/demo 使用交互式页面。"
 }
 
+# --------------------------------------------------------------- PTR demo
+# Sends genuine UDP PTR queries at the authoritative DNS port (host-mapped
+# 15353 in Compose, or AUTH_DNS_PORT for a local stack) while driving ownership
+# changes through the proxy admin API on 8080.
+ptr_demo() {
+  local proxy="$1" dns_port="$2"
+  step "0. 健康检查"
+  c "$proxy/healthz" | pp
+
+  step "1. 播种共用地址 10.70.0.12 的三个发布域名"
+  c -X PUT "$proxy/admin/auth/domains/printer-a.campus.local" -H 'Content-Type: application/json' \
+    -d '{"addresses":["10.70.0.11","10.70.0.12"],"ttl":30,"delay":0}' | pp
+  c -X PUT "$proxy/admin/auth/domains/printer-b.campus.local" -H 'Content-Type: application/json' \
+    -d '{"addresses":["10.70.0.12"],"ttl":30,"delay":0}' | pp
+  c -X PUT "$proxy/admin/auth/domains/press.room.campus.local" -H 'Content-Type: application/json' \
+    -d '{"addresses":["10.70.0.12"],"ttl":30,"delay":0}' | pp
+  c -X DELETE "$proxy/admin/ptr/10.70.0.12" >/dev/null
+  warn "无归属时 PTR 查询（应 NXDOMAIN）："
+  dig -t PTR 10.70.0.12 @127.0.0.1 -p "$dns_port" +short +notcp 2>/dev/null \
+    || python3 -c 'import sys; print("dig 不可用，改用 /v1/ptr")' >&2
+  c "$proxy/v1/ptr/10.70.0.12?timeout=2" | pp
+
+  step "2. 从三个发布者中指定唯一 PTR 目标 printer-b"
+  c -X PUT "$proxy/admin/ptr/10.70.0.12" -H 'Content-Type: application/json' \
+    -d '{"domain":"printer-b.campus.local"}' | pp
+  warn "真实 UDP PTR 查询（字面 IP 与 in-addr.arpa 两种 QNAME）："
+  dig -t PTR 10.70.0.12 @127.0.0.1 -p "$dns_port" +short +notcp 2>/dev/null || true
+  c "$proxy/v1/ptr/10.70.0.12?timeout=2" | pp
+  c "$proxy/v1/ptr/10.70.0.12?timeout=2&reverse=true" | pp
+
+  step "3. 指定失败（域名不发布该地址 / 不存在）应保留原归属"
+  c -X PUT "$proxy/admin/ptr/10.70.0.12" -H 'Content-Type: application/json' \
+    -d '{"domain":"late.refresh.campus.local"}' | pp
+  warn "上面应返回 409，再次查询归属："
+  c "$proxy/v1/ptr/10.70.0.12?timeout=2" | pp
+
+  step "4. 延迟期间换归属：排队的旧 PTR 仍按发送时归属答复"
+  # printer-a publishes 10.70.0.11, so it can be that address's PTR owner.
+  c -X PUT "$proxy/admin/ptr/10.70.0.11" -H 'Content-Type: application/json' \
+    -d '{"domain":"printer-a.campus.local"}' >/dev/null
+  c -X POST "$proxy/admin/ptr/10.70.0.12/delay" -H 'Content-Type: application/json' \
+    -d '{"seconds":1.5}' | pp
+  ( c "$proxy/v1/ptr/10.70.0.12?timeout=4" > "$TMPDIR_RUN/queued.json" ) &
+  local qpid=$!
+  sleep 0.4
+  warn "排队中（queued_replies 应 ≥1）；期间换归属并验证其他地址 PTR / A 查询照常："
+  c "$proxy/admin/ptr" | pp
+  c "$proxy/v1/ptr/10.70.0.11?timeout=2" | pp
+  c "$proxy/v1/a/printer-a.campus.local?timeout=2" | pp
+  c -X PUT "$proxy/admin/ptr/10.70.0.12" -H 'Content-Type: application/json' \
+    -d '{"domain":"printer-a.campus.local"}' | pp
+  wait "$qpid"
+  warn "排队旧查询的答复（应为 printer-b）："
+  pp < "$TMPDIR_RUN/queued.json"
+  c -X POST "$proxy/admin/ptr/10.70.0.12/delay" -H 'Content-Type: application/json' \
+    -d '{"seconds":0}' >/dev/null
+  warn "延迟清零后的新查询（应为 printer-a）："
+  c "$proxy/v1/ptr/10.70.0.12?timeout=2" | pp
+
+  step "5. 从归属域名移除该地址 -> PTR 解除；恢复 A 记录不会自动恢复"
+  c -X PUT "$proxy/admin/auth/domains/printer-a.campus.local" -H 'Content-Type: application/json' \
+    -d '{"addresses":["10.70.0.11"],"ttl":30}' | pp
+  c "$proxy/v1/ptr/10.70.0.12?timeout=2" | pp
+  c -X PUT "$proxy/admin/auth/domains/printer-a.campus.local" -H 'Content-Type: application/json' \
+    -d '{"addresses":["10.70.0.11","10.70.0.12"],"ttl":30}' | pp
+  warn "恢复 A 记录后 PTR 仍无归属（需重新指定）："
+  c "$proxy/v1/ptr/10.70.0.12?timeout=2" | pp
+  c -X PUT "$proxy/admin/ptr/10.70.0.12" -H 'Content-Type: application/json' \
+    -d '{"domain":"printer-a.campus.local"}' | pp
+  warn "重新指定后："
+  c "$proxy/v1/ptr/10.70.0.12?timeout=2" | pp
+
+  step "6. 撤名归属域名 -> PTR 解除"
+  c -X POST "$proxy/admin/revoke/printer-a.campus.local" | pp
+  c "$proxy/v1/ptr/10.70.0.12?timeout=2" | pp
+  c "$proxy/v1/ptr/10.70.0.11?timeout=2" | pp
+
+  ok "PTR 演示完成（真实 UDP 查询由服务端发出）。"
+}
+
 case "$MODE" in
   curl)
     wait_proxy "$PROXY_URL"
@@ -113,6 +197,18 @@ case "$MODE" in
     docker compose up -d --build
     wait_proxy "http://127.0.0.1:8080"
     walkthrough "http://127.0.0.1:8080"
+    ;;
+  ptr)
+    DNS_PORT="${AUTH_DNS_PORT_HOST:-${AUTH_DNS_PORT:-15353}}"
+    if command -v docker >/dev/null 2>&1; then
+      cd "$ROOT"
+      docker compose up -d --build
+      wait_proxy "$PROXY_URL" || exit 1
+    else
+      warn "未找到 docker；假定已有本机栈在运行，权威 UDP 端口 ${DNS_PORT}（可用 AUTH_DNS_PORT_HOST 覆盖）"
+      wait_proxy "$PROXY_URL"
+    fi
+    ptr_demo "$PROXY_URL" "$DNS_PORT"
     ;;
   selftest)
     PYTHON_BIN="${PYTHON:-python3}"
